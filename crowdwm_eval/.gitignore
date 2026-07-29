@@ -12,6 +12,3 @@ __pycache__/
 *.pyc
 *.egg-info/
 .venv/
-
-# The simulator itself is cloned separately -- see README.
-metaurban-repo/

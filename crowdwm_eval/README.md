@@ -18,11 +18,16 @@ MetaUrban env ──> third-person 256×128 ──> POST /predict ──> waypoi
 ## Quick start
 
 ```bash
-bash setup_wsl.sh     # one-time: conda env, metaurban, ORCA, assets
+bash setup_wsl.sh     # one-time: clone metaurban, conda env, ORCA, assets
 bash run.sh           # run the benchmark
 bash status.sh        # watch the run that is happening now
 bash merge.sh         # score it
 ```
+
+`setup_wsl.sh` clones the simulator to `../metaurban-repo` (upstream keeps its
+own `.git`, so it is not vendored here — see the root `.gitignore`) and pulls the
+~5.5 GB of assets, which needs the password from the
+[registration form](https://forms.office.com/r/tFBRFk7u4E).
 
 `run.sh` blocks until the inference server answers a real `/predict`, then runs
 both tasks. Useful knobs:

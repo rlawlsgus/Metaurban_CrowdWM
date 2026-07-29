@@ -1,0 +1,8 @@
+# The MetaUrban simulator is a separate upstream clone with its own .git, not
+# part of this repository. `crowdwm_eval/setup_wsl.sh` clones it (and its ~5.5 GB
+# of assets) on a fresh checkout.
+metaurban-repo/
+
+__pycache__/
+*.pyc
+.DS_Store
