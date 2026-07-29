@@ -1,0 +1,17 @@
+# Run outputs. Episode records and videos are large and regenerable; keep the
+# summary JSONs you care about by committing them explicitly with `git add -f`.
+logs/
+logs_*/
+preview_out/
+video_*/
+*.mp4
+*.png
+
+# Scratch
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+
+# The simulator itself is cloned separately -- see README.
+metaurban-repo/
