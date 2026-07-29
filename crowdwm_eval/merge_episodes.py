@@ -20,6 +20,19 @@ import sys
 MIN_ROUTE_LEN = 2.0
 BASELINE_STEP_CAP = 1000   # the horizon the published baselines were run at
 
+# MetaUrban reports SNS from Deitke et al. (2022): the mean of Success weighted
+# by Time Length and Personal Space Compliance. The number RL/PointNav/eval_ppo.py
+# computes -- one minus the share of steps in contact -- is a different quantity
+# and comes out near 1.0, so it is reported separately as `contact_compliance`
+# rather than as SNS.
+#
+# STL = success x (T_optimal / max(T_optimal, T_agent)); the optimal time is the
+# route length at a reference speed, which the paper does not state. 3.03 m/s is
+# what the policy's own plans ask for (19 rows x 0.12 m at 25 fps), so an oracle
+# moving as fast as this policy ever intends to is the reference.
+STL_REFERENCE_SPEED = 3.03      # m/s
+ENV_DT = 0.1                    # s per env step
+
 # The ego is MetaUrban's `coco` delivery robot, whose own top speed is
 # 5.56 m/s, and one env step is 0.1 s -- so it cannot legitimately cover more
 # than ~0.56 m in a step. The fastest episode ever measured in this harness
@@ -98,42 +111,73 @@ def metrics(rows, step_cap=None):
     is comparable with the published baselines (which used horizon=1000)."""
     if not rows:
         return None
-    sr, spl, sns, sns_strict, cost, rc = [], [], [], [], [], []
+    sr, spl, contact_compliance, cost, rc = [], [], [], [], []
+    stl, psc, events = [], [], []
     for r in rows:
         ep_len = max(1, r["episode_length"])
-        if step_cap is not None and r["steps"] > step_cap:
+        capped = step_cap is not None and r["steps"] > step_cap
+        if capped:
             # It was still going at the cutoff, so under that limit it failed.
+            success = 0
             sr.append(0)
             spl.append(0.0)
         else:
-            sr.append(r["is_success"])
-            if r["is_success"] and r["distance"] > 0:
+            success = r["is_success"]
+            sr.append(success)
+            if success and r["distance"] > 0:
                 spl.append(min(r["route_len"] / r["distance"], 1.0))
             else:
                 spl.append(0.0)
-        sns.append(1.0 - r["not_comply"] / ep_len)
-        sns_strict.append(1.0 - r["not_comply_strict"] / ep_len)
+
+        # STL: the time analogue of SPL.
+        t_agent = max(1, r["steps"] if not capped else step_cap) * ENV_DT
+        t_opt = max(1e-6, r["route_len"] / STL_REFERENCE_SPEED)
+        stl.append(success * min(t_opt / max(t_opt, t_agent), 1.0))
+
+        # PSC: share of steps outside anyone's personal space. Absent from runs
+        # recorded before this was measured -- those contribute nothing.
+        if r.get("psc_steps"):
+            psc.append(1.0 - r["psc_violations_surface"] / r["psc_steps"])
+
+        contact_compliance.append(1.0 - r["not_comply_strict"] / ep_len)
         cost.append(r["cost"])
+        if r.get("contact_events") is not None:
+            events.append(r["contact_events"])
         rc.append(min(max(r["route_completion"], 0.0), 1.0))
 
     def mean(xs):
-        return sum(xs) / len(xs)
+        return sum(xs) / len(xs) if xs else None
 
-    return {
+    out = {
         "episodes": len(rows),
         "SR": mean(sr), "SPL": mean(spl),
-        "SNS": mean(sns), "SNS_strict": mean(sns_strict),
-        "CC": mean(cost), "RouteCompletion": mean(rc),
+        "STL": mean(stl), "PSC": mean(psc),
+        "CC": mean(cost), "CC_events": mean(events),
+        "contact_compliance": mean(contact_compliance),
+        "RouteCompletion": mean(rc),
     }
+    out["SNS"] = (out["STL"] + out["PSC"]) / 2 if out["PSC"] is not None else None
+    return out
+
+
+def _fmt(value, spec="%.3f"):
+    return "  n/a" if value is None else spec % value
 
 
 def show(label, m):
     if m is None:
         print("%-30s (no episodes)" % label)
         return
-    print("%-30s n=%3d  SR=%.3f  SPL=%.3f  SNS=%.3f (strict %.3f)  CC=%.2f  RC=%.3f"
-          % (label, m["episodes"], m["SR"], m["SPL"], m["SNS"],
-             m["SNS_strict"], m["CC"], m["RouteCompletion"]))
+    print("%-30s n=%3d  SR=%s  SPL=%s  SNS=%s  CC=%s (%s ev)  RC=%s"
+          % (label, m["episodes"], _fmt(m["SR"]), _fmt(m["SPL"]), _fmt(m["SNS"]),
+             _fmt(m["CC"], "%.2f"), _fmt(m["CC_events"], "%.2f"),
+             _fmt(m["RouteCompletion"])))
+    if m["SNS"] is not None:
+        print("%-30s   STL=%s  PSC=%s   (SNS = their mean)"
+              % ("", _fmt(m["STL"]), _fmt(m["PSC"])))
+    else:
+        print("%-30s   SNS needs PSC, which this run did not record; "
+              "contact_compliance=%s" % ("", _fmt(m["contact_compliance"])))
 
 
 def main(paths):

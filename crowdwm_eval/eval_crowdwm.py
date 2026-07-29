@@ -26,8 +26,8 @@ import numpy as np
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 
-from bridge import (EpisodeRecorder, Frame, PurePursuit, SceneReader,  # noqa: E402
-                    ThirdPersonCam, WMPlanner)
+from bridge import (EpisodeRecorder, Frame, ProximityMonitor,  # noqa: E402
+                    PurePursuit, SceneReader, ThirdPersonCam, WMPlanner)
 from wm_client import WMClient  # noqa: E402
 
 # metaurban/constants.py resolves the pedestrian assets as a path relative to
@@ -401,6 +401,11 @@ def run(args):
                 on_image=maybe_save_image,
             )
             state["planner"] = planner
+            state["proximity"] = ProximityMonitor(
+                env,
+                radius=args.psc_radius,
+                ego_radius=(args.ego_width or 1.0) / 2.0,
+            )
             if recorder is not None and recorder.mode == "wide":
                 recorder.wide_cam = ThirdPersonCam(
                     env.engine,
@@ -433,6 +438,15 @@ def run(args):
         t_episode = time.time()
         calls_at_start = planner.num_calls
         fails_at_start = planner.num_failures
+
+        # Cost counts one unit per *step* of contact, but the paper describes CC
+        # as "crash frequency". A single scrape along a wall is one incident and
+        # ten units. Count both so either definition can be reported.
+        contact_events = 0
+        in_contact = False
+        proximity = state.get("proximity")
+        if proximity is not None:
+            proximity.reset()
         # With the time limit off the env will never end an episode itself,
         # so the loop needs its own backstop against an agent that is stuck.
         step_cap = args.horizon if args.horizon > 0 else args.max_steps
@@ -452,9 +466,17 @@ def run(args):
                 cost += 1.0
             if info.get("crash_human"):
                 cost += 1.0
-            if info.get("crash_vehicle") or info.get("crash_object") or info.get("crash_human"):
+            touching = bool(info.get("crash_vehicle") or info.get("crash_object")
+                            or info.get("crash_human"))
+            if touching:
                 not_comply += 1.0
                 not_comply_strict += 1.0
+                if not in_contact:
+                    contact_events += 1
+            in_contact = touching
+
+            if proximity is not None:
+                proximity.update(agent)
 
             pos = np.array(agent.position)[:2]
             dis += float(np.linalg.norm(pos - last_pos))
@@ -532,6 +554,15 @@ def run(args):
             "server_calls": planner.num_calls - calls_at_start,
             "server_failures": planner.num_failures - fails_at_start,
             "jammed": jammed,
+            # CC as an incident count rather than a contact-step count.
+            "contact_events": contact_events,
+            # Personal Space Compliance inputs, for SNS = (STL + PSC) / 2.
+            "psc_steps": proximity.steps if proximity else 0,
+            "psc_violations_surface": proximity.violations_surface if proximity else 0,
+            "psc_violations_centre": proximity.violations_centre if proximity else 0,
+            "min_pedestrian_distance": (None if proximity is None
+                                        or proximity.min_distance == float("inf")
+                                        else round(proximity.min_distance, 3)),
             "_info": info,
             "_t_reset": t_reset,
             "_t_step": t_step,
@@ -718,6 +749,11 @@ def parse_args(argv=None):
     # are cylinders of RADIUS 0.35). Changing this makes CC and crash-based
     # termination incomparable with the published baselines, which all drove the
     # robot body -- report it as a separate configuration, not as the same one.
+    p.add_argument("--psc-radius", type=float, default=0.2,
+                   help="personal space radius for PSC, the second half of "
+                        "SNS = (STL + PSC) / 2. MetaUrban's text says "
+                        "'distance < 0.2 meters' without saying centre-to-centre "
+                        "or surface-to-surface, so both are recorded")
     p.add_argument("--ego-width", type=float, default=None)
     p.add_argument("--ego-length", type=float, default=None)
     p.add_argument("--ego-height", type=float, default=None)

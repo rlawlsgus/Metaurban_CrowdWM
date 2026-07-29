@@ -309,6 +309,87 @@ MIN_USABLE_ROUTE = 2.0    # below this MetaUrban calls the episode an instant su
 GOAL_REACH_THRESHOLD = 1.0
 
 
+class ProximityMonitor:
+    """Per-step distance to the nearest pedestrian, for Personal Space Compliance.
+
+    MetaUrban's SNS is `(STL + PSC) / 2` (Deitke et al. 2022), and PSC is the
+    fraction of steps the agent is *not* inside anyone's personal space. The
+    paper gives the threshold as "distance < 0.2 meters" but not whether that is
+    measured centre to centre or surface to surface, so both are counted here
+    and the choice is left to the report.
+
+    The object scan is the expensive part, so the pedestrian list is cached and
+    refreshed every `refresh` steps -- they are spawned at reset and only
+    occasionally respawn, while their positions are read fresh every step.
+    """
+
+    def __init__(self, env, radius=0.2, refresh=25, ego_radius=0.22,
+                 pedestrian_radius=0.35):
+        self.env = env
+        self.radius = radius
+        self.refresh = max(1, refresh)
+        self.surface_pad = ego_radius + pedestrian_radius
+        self._peds = []
+        self._age = 10 ** 9
+        self.reset()
+
+    def reset(self):
+        self._peds = []
+        self._age = 10 ** 9
+        self.steps = 0
+        self.violations_centre = 0
+        self.violations_surface = 0
+        self.min_distance = float("inf")
+
+    def _refresh_if_stale(self):
+        if self._age < self.refresh:
+            self._age += 1
+            return
+        self._age = 0
+        peds = []
+        try:
+            objects = self.env.engine.get_objects()
+        except Exception:
+            objects = {}
+        for obj in objects.values():
+            if _is_pedestrian(obj) and getattr(obj, "position", None) is not None:
+                peds.append(obj)
+        self._peds = peds
+
+    def update(self, agent):
+        """Call once per env step, after stepping."""
+        self._refresh_if_stale()
+        self.steps += 1
+        if not self._peds:
+            return
+
+        ex, ey = _planar(agent.position)
+        best = float("inf")
+        for obj in self._peds:
+            try:
+                ox, oy = _planar(obj.position)
+            except Exception:
+                continue
+            d = math.hypot(ox - ex, oy - ey)
+            if d < best:
+                best = d
+        if best == float("inf"):
+            return
+
+        self.min_distance = min(self.min_distance, best)
+        if best < self.radius:
+            self.violations_centre += 1
+        if best - self.surface_pad < self.radius:
+            self.violations_surface += 1
+
+    def psc(self, surface=True):
+        """Personal Space Compliance: share of steps outside personal space."""
+        if not self.steps:
+            return 1.0
+        bad = self.violations_surface if surface else self.violations_centre
+        return 1.0 - bad / self.steps
+
+
 def goal_position(agent, mode="auto", lookahead=20.0):
     """World (x, y) of the navigation goal.
 
