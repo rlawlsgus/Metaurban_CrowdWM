@@ -26,7 +26,7 @@ import numpy as np
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 
-from bridge import (EpisodeRecorder, Frame, ProximityMonitor,  # noqa: E402
+from bridge import (CrashAuditor, EpisodeRecorder, Frame, ProximityMonitor,  # noqa: E402
                     PurePursuit, SceneReader, ThirdPersonCam, WMPlanner)
 from wm_client import WMClient  # noqa: E402
 
@@ -314,10 +314,6 @@ class Metrics:
         out = ("episodes=%d  SR=%.3f  SPL=%.3f  SNS=%.3f (strict %.3f)  CC=%.2f  RC=%.3f"
                % (s["episodes"], s["SR"], s["SPL"], s["SNS"], s["SNS_strict"],
                   s["CC"], s["RouteCompletion"]))
-        if self.degenerate:
-            out += "  [%d degenerate route%s %s]" % (
-                self.degenerate, "" if self.degenerate == 1 else "s",
-                "skipped" if self.skip_degenerate else "included")
         if self.excluded:
             out += "  [%d excluded: jammed]" % self.excluded
         return out
@@ -406,6 +402,7 @@ def run(args):
                 radius=args.psc_radius,
                 ego_radius=(args.ego_width or 1.0) / 2.0,
             )
+            state["auditor"] = CrashAuditor(env, gate_radius=args.crash_gate_radius)
             if recorder is not None and recorder.mode == "wide":
                 recorder.wide_cam = ThirdPersonCam(
                     env.engine,
@@ -444,9 +441,33 @@ def run(args):
         # ten units. Count both so either definition can be reported.
         contact_events = 0
         in_contact = False
+        # What the agent actually hits. Brushing static street furniture after
+        # straying off the sidewalk is a very different failure from walking into
+        # a pedestrian, and CC alone cannot tell them apart.
+        CRASH_KINDS = ("crash_object", "crash_vehicle", "crash_human",
+                       "crash_building", "crash_sidewalk")
+        crash_steps = {k: 0 for k in CRASH_KINDS}
+        crash_events = {k: 0 for k in CRASH_KINDS}
+        crash_active = {k: False for k in CRASH_KINDS}
+        # Frozen copy of the counters at --cc-checkpoint steps, so the CC that a
+        # shorter-horizon run would have produced can be recovered afterwards
+        # instead of requiring another five hours.
+        checkpoint = None
+        # Steering sign flips per step: the number that made the left-right
+        # weave visible in every recorded video measurable. A healthy tracker
+        # should sit well under 0.1; the old proportional controller lived in
+        # bang-bang saturation.
+        steer_flips = 0
+        prev_steer = 0.0
+        cost_gated = 0.0
+        gated_events = 0
+        in_gated_contact = False
         proximity = state.get("proximity")
         if proximity is not None:
             proximity.reset()
+        auditor = state.get("auditor")
+        if auditor is not None:
+            auditor.reset()
         # With the time limit off the env will never end an episode itself,
         # so the loop needs its own backstop against an agent that is stuck.
         step_cap = args.horizon if args.horizon > 0 else args.max_steps
@@ -454,6 +475,10 @@ def run(args):
             t0 = time.time()
             action = planner.act(agent)
             t1 = time.time()
+            if action[0] * prev_steer < 0 and (abs(action[0]) > 0.05
+                                               or abs(prev_steer) > 0.05):
+                steer_flips += 1
+            prev_steer = action[0]
             _, _, terminated, truncated, info = env.step(action)
             t_act += t1 - t0
             t_step += time.time() - t1
@@ -475,8 +500,46 @@ def run(args):
                     contact_events += 1
             in_contact = touching
 
+            # Distance-gated recount of the same flags. Only steps the engine
+            # already flagged are re-examined, so this costs nothing on the
+            # overwhelmingly common clean step.
+            gated_hit = False
+            if touching and auditor is not None:
+                gated_hit = auditor.check(agent)
+                if gated_hit:
+                    cost_gated += 1.0
+                    if not in_gated_contact:
+                        gated_events += 1
+            in_gated_contact = gated_hit
+
+            for kind in CRASH_KINDS:
+                hit = bool(info.get(kind))
+                if hit:
+                    crash_steps[kind] += 1
+                    if not crash_active[kind]:
+                        crash_events[kind] += 1
+                crash_active[kind] = hit
+
             if proximity is not None:
                 proximity.update(agent)
+
+            if checkpoint is None and n_steps >= args.cc_checkpoint > 0:
+                checkpoint = {
+                    "steps": n_steps,
+                    "cost": cost,
+                    "contact_events": contact_events,
+                    "cost_gated": cost_gated,
+                    "contact_events_gated": gated_events,
+                    "not_comply": not_comply,
+                    "not_comply_strict": not_comply_strict,
+                    "distance": dis,
+                    "route_completion": float(info.get("route_completion", 0.0)),
+                    "crash_steps": dict(crash_steps),
+                    "crash_events": dict(crash_events),
+                    "psc_steps": proximity.steps if proximity else 0,
+                    "psc_violations_surface": (proximity.violations_surface
+                                               if proximity else 0),
+                }
 
             pos = np.array(agent.position)[:2]
             dis += float(np.linalg.norm(pos - last_pos))
@@ -556,6 +619,18 @@ def run(args):
             "jammed": jammed,
             # CC as an incident count rather than a contact-step count.
             "contact_events": contact_events,
+            "crash_steps": crash_steps,
+            "crash_events": crash_events,
+            "steer_flips": steer_flips,
+            "steer_flip_rate": round(steer_flips / max(1, n_steps), 4),
+            # The engine's flags, recounted with the distance gate, plus the
+            # measured gap at every flagged step -- the audit trail that says
+            # whether the raw flags were physical or phantom.
+            "cost_gated": cost_gated,
+            "contact_events_gated": gated_events,
+            "flag_gaps": auditor.flag_gaps if auditor is not None else [],
+            # Everything above, frozen at --cc-checkpoint steps.
+            "checkpoint": checkpoint,
             # Personal Space Compliance inputs, for SNS = (STL + PSC) / 2.
             "psc_steps": proximity.steps if proximity else 0,
             "psc_violations_surface": proximity.violations_surface if proximity else 0,
@@ -749,6 +824,14 @@ def parse_args(argv=None):
     # are cylinders of RADIUS 0.35). Changing this makes CC and crash-based
     # termination incomparable with the published baselines, which all drove the
     # robot body -- report it as a separate configuration, not as the same one.
+    p.add_argument("--crash-gate-radius", type=float, default=0.44,
+                   help="a flagged crash counts only if the nearest obstacle "
+                        "surface is within this distance of the ego centre. "
+                        "Raw engine-flag counts are recorded alongside")
+    p.add_argument("--cc-checkpoint", type=int, default=1000,
+                   help="freeze the cost/contact/PSC counters at this step count "
+                        "so the metrics a shorter-horizon run would have produced "
+                        "can be recovered from the same episodes. 0 disables")
     p.add_argument("--psc-radius", type=float, default=0.2,
                    help="personal space radius for PSC, the second half of "
                         "SNS = (STL + PSC) / 2. MetaUrban's text says "

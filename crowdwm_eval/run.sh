@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Run the CrowdWM agent on the MetaUrban benchmark.
 #
-#   bash run.sh                      # both tasks, 100 episodes, human body
-#   BODY=robot bash run.sh           # MetaUrban's stock delivery robot instead
-#   TASKS=pointnav bash run.sh       # one task only
-#   EPISODES=20 bash run.sh          # shorter run
-#   SERVER_HOST=1.2.3.4 bash run.sh  # a different inference server
+#   bash run.sh                          # both tasks, 100 episodes, human body
+#   PROTOCOL=capability bash run.sh      # no step limit, no out-of-road ending
+#   BODY=robot bash run.sh               # MetaUrban's stock delivery robot
+#   TASKS=pointnav bash run.sh           # one task only
+#   EPISODES=20 bash run.sh              # shorter run
+#   SERVER_HOST=1.2.3.4 bash run.sh      # a different inference server
+#   TUNING="..." bash run.sh             # override the flags entirely
 #
 # Blocks until the inference server answers a real /predict, then hands off to
 # run_benchmark2.sh, which does the actual work: two headless workers over
@@ -22,11 +24,29 @@ SERVER_HOST="${SERVER_HOST:-163.152.162.171}"
 SERVER_PORT="${SERVER_PORT:-8011}"
 WAIT_MIN="${WAIT_MIN:-240}"
 BODY="${BODY:-human}"
+PROTOCOL="${PROTOCOL:-baseline}"
 
 # Settings chosen by measurement, not taste -- see README "Harness settings".
 BASE="--goal-mode waypoint --goal-lookahead 12 --goal-reach-threshold 1.0 \
 --replan-period 4 --server-fps 25 --max-speed 4.0 --bootstrap-speed 1.2 \
---horizon 0 --stall-steps 600 --cc-limit 10 --cc-retries 1 --no-out-of-road-done"
+--stall-steps 600 --cc-limit 10 --cc-retries 1 --cc-checkpoint 1000"
+
+case "$PROTOCOL" in
+    baseline)
+        # Comparable with the published numbers: leaving the sidewalk ends the
+        # episode, and there is a step limit. 1500 rather than the paper's 1000
+        # because this policy walks at pedestrian pace; --cc-checkpoint 1000 still
+        # records what the counters were at 1000 steps, so the strictly
+        # comparable figures come out of the same run.
+        PROTOCOL_ARGS="--horizon 1500" ;;
+    capability)
+        # How far the policy gets with nothing cutting it off. Not comparable to
+        # the baselines -- they were scored with both limits in place.
+        PROTOCOL_ARGS="--horizon 0 --no-out-of-road-done" ;;
+    *)
+        echo "PROTOCOL must be 'baseline' or 'capability', got '$PROTOCOL'" >&2
+        exit 2 ;;
+esac
 
 case "$BODY" in
     human)
@@ -42,7 +62,7 @@ case "$BODY" in
         echo "BODY must be 'human' or 'robot', got '$BODY'" >&2; exit 2 ;;
 esac
 
-export TUNING="$BASE $BODY_ARGS"
+export TUNING="${TUNING:-$BASE $PROTOCOL_ARGS $BODY_ARGS}"
 export TASKS="${TASKS:-socialnav pointnav}"
 export EPISODES="${EPISODES:-100}"
 
@@ -51,5 +71,5 @@ bash _wait_server.sh "$SERVER_HOST" "$SERVER_PORT" "$WAIT_MIN" || {
     exit 1
 }
 
-echo "=== body: $BODY ==="
+echo "=== body: $BODY   protocol: $PROTOCOL ==="
 exec bash run_benchmark2.sh "http://$SERVER_HOST:$SERVER_PORT/predict"

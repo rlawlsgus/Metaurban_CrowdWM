@@ -113,9 +113,25 @@ def metrics(rows, step_cap=None):
         return None
     sr, spl, contact_compliance, cost, rc = [], [], [], [], []
     stl, psc, events = [], [], []
+    gated_cost, gated_events = [], []
     for r in rows:
         ep_len = max(1, r["episode_length"])
         capped = step_cap is not None and r["steps"] > step_cap
+
+        # With a checkpoint recorded, a capped row is scored from the counters as
+        # they stood at the cutoff rather than from the whole episode -- so CC and
+        # PSC get truncated too, not just SR and SPL.
+        cp = r.get("checkpoint") if capped else None
+        if cp and step_cap is not None and cp.get("steps") == step_cap:
+            r = dict(r, cost=cp["cost"], contact_events=cp["contact_events"],
+                     cost_gated=cp.get("cost_gated"),
+                     contact_events_gated=cp.get("contact_events_gated"),
+                     not_comply=cp["not_comply"],
+                     not_comply_strict=cp["not_comply_strict"],
+                     distance=cp["distance"],
+                     psc_steps=cp["psc_steps"],
+                     psc_violations_surface=cp["psc_violations_surface"])
+            ep_len = max(1, step_cap)
         if capped:
             # It was still going at the cutoff, so under that limit it failed.
             success = 0
@@ -143,6 +159,9 @@ def metrics(rows, step_cap=None):
         cost.append(r["cost"])
         if r.get("contact_events") is not None:
             events.append(r["contact_events"])
+        if r.get("cost_gated") is not None:
+            gated_cost.append(r["cost_gated"])
+            gated_events.append(r.get("contact_events_gated") or 0)
         rc.append(min(max(r["route_completion"], 0.0), 1.0))
 
     def mean(xs):
@@ -153,6 +172,7 @@ def metrics(rows, step_cap=None):
         "SR": mean(sr), "SPL": mean(spl),
         "STL": mean(stl), "PSC": mean(psc),
         "CC": mean(cost), "CC_events": mean(events),
+        "CC_gated": mean(gated_cost), "CC_gated_events": mean(gated_events),
         "contact_compliance": mean(contact_compliance),
         "RouteCompletion": mean(rc),
     }
@@ -175,6 +195,9 @@ def show(label, m):
     if m["SNS"] is not None:
         print("%-30s   STL=%s  PSC=%s   (SNS = their mean)"
               % ("", _fmt(m["STL"]), _fmt(m["PSC"])))
+    if m.get("CC_gated") is not None:
+        print("%-30s   CC gated by distance=%s (%s ev)"
+              % ("", _fmt(m["CC_gated"], "%.2f"), _fmt(m["CC_gated_events"], "%.2f")))
     else:
         print("%-30s   SNS needs PSC, which this run did not record; "
               "contact_compliance=%s" % ("", _fmt(m["contact_compliance"])))
@@ -198,23 +221,51 @@ def main(paths):
             print("  every one of %d episodes was rejected" % len(all_rows))
             continue
 
-        real = [r for r in clean if not r["degenerate"]]
-        deg = len(clean) - len(real)
         longest = max(r["steps"] for r in clean)
 
         show("scored", metrics(clean))
-        show("scored, excl. degenerate", metrics(real))
         if longest > BASELINE_STEP_CAP:
-            show("^ same, @%d steps" % BASELINE_STEP_CAP,
-                 metrics(real, step_cap=BASELINE_STEP_CAP))
+            show("scored, @%d steps" % BASELINE_STEP_CAP,
+                 metrics(clean, step_cap=BASELINE_STEP_CAP))
+
+        flips = [r["steer_flip_rate"] for r in clean if r.get("steer_flip_rate") is not None]
+        if flips:
+            print("%-30s mean %.3f  max %.3f  (sign changes per step; the "
+                  "old controller weaved at ~bang-bang)"
+                  % ("steering flip rate", sum(flips) / len(flips), max(flips)))
         # Kept for reference: what the numbers look like with nothing rejected,
         # so the effect of the rejection policy is visible rather than assumed.
         show("(unfiltered, for reference)", metrics(all_rows))
 
-        print("%-30s %d of %d (%.0f%%) -- routes under %.0f m, which MetaUrban "
-              "scores as instant successes"
-              % ("degenerate routes", deg, len(clean),
-                 100.0 * deg / len(clean), MIN_ROUTE_LEN))
+        # What is the agent actually hitting? Street furniture after straying off
+        # the sidewalk and a pedestrian collision both land in CC, but they mean
+        # different things.
+        kinds = {}
+        for r in clean:
+            for kind, n in (r.get("crash_steps") or {}).items():
+                if n:
+                    k = kinds.setdefault(kind, [0, 0, 0])
+                    k[0] += n
+                    k[1] += (r.get("crash_events") or {}).get(kind, 0)
+                    k[2] += 1
+        if kinds:
+            print("%-30s %10s %8s %10s" % ("contact by type", "steps", "events", "episodes"))
+            for kind in sorted(kinds, key=lambda k: -kinds[k][0]):
+                steps, ev, eps = kinds[kind]
+                print("%-30s %10d %8d %10d" % ("  " + kind, steps, ev, eps))
+
+        # Where were the obstacles when the engine said "crash"? Near zero means
+        # the flags are physical; half a metre or more means the other party's
+        # collision shape is bigger than what is on screen.
+        gaps = sorted(g for r in clean for g in (r.get("flag_gaps") or []))
+        if gaps:
+            bands = [(-9.0, 0.1), (0.1, 0.44), (0.44, 1.0), (1.0, 2.0), (2.0, 99.0)]
+            dist = "  ".join(
+                "%s: %d" % ("<0.1" if lo < 0 else "%.2g-%.2g" % (lo, hi),
+                            sum(1 for g in gaps if lo <= g < hi))
+                for lo, hi in bands)
+            print("%-30s median %.2f m   %s"
+                  % ("gap at flagged steps", gaps[len(gaps) // 2], dist))
 
         print("%-30s %d of %d (%.0f%%)"
               % ("rejected as outliers", len(dropped), len(all_rows),

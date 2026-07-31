@@ -390,6 +390,86 @@ class ProximityMonitor:
         return 1.0 - bad / self.steps
 
 
+class CrashAuditor:
+    """Ground-truth distance check behind the engine's crash flags.
+
+    The flags come from a Bullet `contactTest` against the ego's (swapped,
+    human-sized) chassis box -- but the *other* party's collision shape is
+    whatever the asset ships with, and nothing guarantees it matches the visual
+    mesh. The recorded videos show almost no visible touching at CC ~1.3-2.0,
+    which is exactly what oversized obstacle shapes would produce.
+
+    So, on every step a crash flag fires, measure the planar distance from the
+    ego centre to the nearest obstacle *surface* (centre distance minus half the
+    obstacle's reported footprint). A flag only counts as a gated crash if that
+    surface comes within `gate_radius` of the ego centre. Every flagged step's
+    distance is also recorded, so "the flags fire at 1.5 m" is an observable
+    fact rather than a suspicion.
+
+    Distances are approximate -- footprints are boxes reduced to a radius -- but
+    the question they answer is binary at very different scales: a real contact
+    with our 0.22 m body sits near zero, a phantom from an inflated shape sits
+    at half a metre or more.
+    """
+
+    def __init__(self, env, gate_radius=0.44, refresh=25):
+        self.env = env
+        self.gate_radius = gate_radius
+        self.refresh = max(1, refresh)
+        self._cache = []
+        self._age = 10 ** 9
+        self.reset()
+
+    def reset(self):
+        self._cache = []
+        self._age = 10 ** 9
+        self.flag_gaps = []          # nearest surface gap at each flagged step
+
+    def _obstacles(self, ego):
+        if self._age < self.refresh:
+            self._age += 1
+            return self._cache
+        self._age = 0
+        out = []
+        try:
+            objects = self.env.engine.get_objects()
+        except Exception:
+            objects = {}
+        ego_id = getattr(ego, "id", None)
+        for obj in objects.values():
+            if obj is ego or getattr(obj, "id", None) == ego_id:
+                continue
+            pos = getattr(obj, "position", None)
+            if pos is None or len(pos) < 2:
+                continue
+            w = float(getattr(obj, "WIDTH", 0.0) or 0.0)
+            l = float(getattr(obj, "LENGTH", 0.0) or 0.0)
+            radius = max(0.15, 0.5 * max(w, l))
+            out.append((obj, radius))
+        self._cache = out
+        return out
+
+    def gap(self, ego):
+        """Planar distance from ego centre to the nearest obstacle surface."""
+        ex, ey = _planar(ego.position)
+        best = float("inf")
+        for obj, radius in self._obstacles(ego):
+            try:
+                ox, oy = _planar(obj.position)
+            except Exception:
+                continue
+            d = math.hypot(ox - ex, oy - ey) - radius
+            if d < best:
+                best = d
+        return best
+
+    def check(self, ego):
+        """Call on a flagged step. Returns True if the crash passes the gate."""
+        g = self.gap(ego)
+        self.flag_gaps.append(round(g, 3))
+        return g <= self.gate_radius
+
+
 def goal_position(agent, mode="auto", lookahead=20.0):
     """World (x, y) of the navigation goal.
 
@@ -492,17 +572,55 @@ class PurePursuit:
 
     MetaUrban's action space is normalised: steering in [-1, 1] maps to the
     agent's steering range, throttle in [-1, 1] to brake/accelerate.
+
+    The steering law is the actual pure-pursuit geometry -- wheel angle
+    `atan(2 L sin(alpha) / Ld)` for wheelbase L and lookahead distance Ld --
+    normalised by the vehicle's own maximum wheel angle, then rate-limited.
+    The first version of this controller was a proportional map
+    `alpha / 0.6 rad` with no smoothing: gain high enough to saturate at a 34
+    degree error, which at a 10 Hz control period turned every straight into a
+    bang-bang weave (every recorded episode oscillated left-right, brushing
+    street furniture on both sides). The rate limit is what kills the limit
+    cycle; the deadband stops chatter around zero.
     """
 
     def __init__(self, lookahead=1.6, min_lookahead=0.8, lookahead_gain=0.4,
-                 max_steer_rad=0.6, speed_kp=1.2, max_speed=2.5, min_speed=0.2):
+                 max_steer_rad=0.6, speed_kp=1.2, max_speed=2.5, min_speed=0.2,
+                 steer_rate=0.25, deadband_rad=0.02):
         self.lookahead = lookahead
         self.min_lookahead = min_lookahead
         self.lookahead_gain = lookahead_gain
+        # Fallback wheel-angle range; replaced by the agent's own max_steering
+        # the first time act() sees the agent.
         self.max_steer_rad = max_steer_rad
         self.speed_kp = speed_kp
         self.max_speed = max_speed
         self.min_speed = min_speed
+        self.steer_rate = steer_rate        # max change in normalised steering per step
+        self.deadband_rad = deadband_rad
+        self._last_steer = 0.0
+        self._geom = None
+
+    def reset(self):
+        self._last_steer = 0.0
+
+    def _geometry(self, agent):
+        """(wheelbase, max wheel angle in rad), read once from the agent."""
+        if self._geom is None:
+            front = float(getattr(agent, "FRONT_WHEELBASE", 0.0) or 0.0)
+            rear = float(getattr(agent, "REAR_WHEELBASE", 0.0) or 0.0)
+            wheelbase = front + rear
+            if wheelbase <= 0:
+                wheelbase = float(getattr(agent, "LENGTH", 1.5))
+            max_steer = self.max_steer_rad
+            try:
+                deg = agent.config.get("max_steering")
+                if deg:
+                    max_steer = math.radians(float(deg))
+            except Exception:
+                pass
+            self._geom = (wheelbase, max_steer)
+        return self._geom
 
     @staticmethod
     def _wrap(a):
@@ -536,7 +654,16 @@ class PurePursuit:
         (tx, ty), _ = self._lookahead_point(path, pos, dist)
 
         alpha = self._wrap(math.atan2(ty - pos[1], tx - pos[0]) - float(agent.heading_theta))
-        steering = float(np.clip(alpha / self.max_steer_rad, -1.0, 1.0))
+        if abs(alpha) < self.deadband_rad:
+            alpha = 0.0
+
+        wheelbase, max_steer = self._geometry(agent)
+        ld = max(0.5, math.hypot(tx - pos[0], ty - pos[1]))
+        wheel_angle = math.atan2(2.0 * wheelbase * math.sin(alpha), ld)
+        raw = float(np.clip(wheel_angle / max_steer, -1.0, 1.0))
+        steering = float(np.clip(raw, self._last_steer - self.steer_rate,
+                                 self._last_steer + self.steer_rate))
+        self._last_steer = steering
 
         # Slow down for sharp turns so the robot can actually make the corner.
         turn_scale = max(0.25, 1.0 - abs(alpha) / math.pi)
@@ -618,6 +745,8 @@ class WMPlanner:
         self.plan_speed = 0.0
         self.prev_velocity = self.velocity(agent)
         self.goal_dists = []
+        if hasattr(self.controller, "reset"):
+            self.controller.reset()
         if self.waypoint is not None:
             self.waypoint.reset(agent)
         self._init_remaining_time(agent)

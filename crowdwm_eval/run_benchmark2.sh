@@ -88,10 +88,12 @@ for TASK in $TASKS; do
     echo "########## $TASK ##########"
     # Contiguous per-worker seed ranges. Workers append to the same JSONL; each
     # record is a single flushed line, so they interleave without tearing.
+    # START_SEED lets a follow-up run cover the other half of the seed range
+    # (e.g. EPISODES=50 START_SEED=50) into its own stamp.
     PER=$(( (EPISODES + WORKERS - 1) / WORKERS ))
     PIDS=()
     for w in $(seq 0 $(( WORKERS - 1 ))); do
-        WSTART=$(( w * PER ))
+        WSTART=$(( ${START_SEED:-0} + w * PER ))
         WCOUNT=$(( EPISODES - w * PER )); [ "$WCOUNT" -gt "$PER" ] && WCOUNT="$PER"
         [ "$WCOUNT" -le 0 ] && continue
         WLOG="$LOGS/${TASK}_${STAMP}_w${w}.log"
